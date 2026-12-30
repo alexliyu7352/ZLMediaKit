@@ -143,21 +143,41 @@ bool MP4MuxerInterface::inputFrame(const Frame::Ptr &frame) {
             // 这里的代码逻辑是让SPS、PPS、IDR这些时间戳相同的帧打包到一起当做一个帧处理，  [AUTO-TRANSLATED:edf57c32]
             // The code logic here is to package frames with the same timestamp, such as SPS, PPS, and IDR, as one frame,
             track.merger.inputFrame(frame, [this, &track](uint64_t dts, uint64_t pts, const Buffer::Ptr &buffer, bool have_idr) {
-                int64_t dts_out, pts_out;
-                track.stamp.revise(dts, pts, dts_out, pts_out);
-                mp4_writer_write(_mov_writter.get(), track.track_id, buffer->data(), buffer->size(), pts_out, dts_out, have_idr ? MOV_AV_FLAG_KEYFREAME : 0);
+                writeFrame(track, buffer->data(), buffer->size(), dts, pts, have_idr);
             });
             break;
         }
 
         default: {
-            int64_t dts_out, pts_out;
-            track.stamp.revise(frame->dts(), frame->pts(), dts_out, pts_out);
-            mp4_writer_write(_mov_writter.get(), track.track_id, frame->data() + frame->prefixSize(), frame->size() - frame->prefixSize(), pts_out, dts_out, frame->keyFrame() ? MOV_AV_FLAG_KEYFREAME : 0);
+            writeFrame(track, frame->data() + frame->prefixSize(), frame->size() - frame->prefixSize(), frame->dts(), frame->pts(), frame->keyFrame());
             break;
         }
     }
     return true;
+}
+
+void MP4MuxerInterface::writeFrame(MP4Track &track, const char *data, size_t size, uint64_t dts, uint64_t pts, bool key_frame) {
+    int64_t dts_out, pts_out;
+    track.stamp.revise(dts, pts, dts_out, pts_out);
+    auto flags = key_frame ? MOV_AV_FLAG_KEYFREAME : 0;
+
+    if (track.pending) {
+        mp4_writer_write(_mov_writter.get(), track.track_id, track.pending->data(), track.pending->size(), track.pending_pts, track.pending_dts, track.pending_flags);
+        track.pending = nullptr;
+    } else if (_segment_per_frame && track.stamp.getRelativeStamp() > dts_out) {
+        // 音视频同步在本帧之后才生效，下一帧的时间戳会向前跳。而单独输出一帧时，其时长为与上一帧的间隔(首帧为0)，因此与下一帧之间有空洞，
+        // mse播放器会停在空洞处，并丢弃后续画面直到下一个关键帧。所以等下一帧一起输出，使本帧的时长覆盖到下一帧，最多等一帧
+        // The audio and video synchronization takes effect after this frame, so the timestamp of the next frame jumps forward. However, if a
+        // frame is output alone, its duration is the interval from the previous one (0 for the first frame), so there is a gap before the next
+        // frame. Mse players stop at the gap and discard the pictures until the next key frame. So output this frame together with the next
+        // one to make its duration reach the next one, it waits for one frame at most
+        track.pending = std::make_shared<BufferString>(string(data, size));
+        track.pending_dts = dts_out;
+        track.pending_pts = pts_out;
+        track.pending_flags = flags;
+        return;
+    }
+    mp4_writer_write(_mov_writter.get(), track.track_id, data, size, pts_out, dts_out, flags);
 }
 
 bool MP4MuxerInterface::addTrack(const Track::Ptr &track) {
@@ -226,6 +246,7 @@ bool MP4MuxerInterface::addTrack(const Track::Ptr &track) {
 
 MP4MuxerMemory::MP4MuxerMemory() {
     _memory_file = std::make_shared<MP4FileMemory>();
+    _segment_per_frame = true;
 }
 
 MP4FileIO::Writer MP4MuxerMemory::createWriter() {

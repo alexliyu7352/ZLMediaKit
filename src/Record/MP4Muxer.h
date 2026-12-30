@@ -89,6 +89,11 @@ public:
 protected:
     virtual MP4FileIO::Writer createWriter() = 0;
 
+protected:
+    // 是否每帧输出一个分片
+    // Whether a segment is output for each frame
+    bool _segment_per_frame = false;
+
 private:
     bool _started = false;
     bool _have_video = false;
@@ -104,7 +109,17 @@ private:
         int track_id = -1;
         Stamp stamp;
         FrameMergerImp merger;
+        // 等待下一帧的帧，见writeFrame
+        // The frame waiting for the next one, see writeFrame
+        toolkit::Buffer::Ptr pending;
+        int64_t pending_dts;
+        int64_t pending_pts;
+        int pending_flags;
     };
+
+    void writeFrame(MP4Track &track, const char *data, size_t size, uint64_t dts, uint64_t pts, bool key_frame);
+
+private:
     std::unordered_map<int, MP4Track> _tracks;
     StampSync _stamp_sync;
 };
