@@ -89,9 +89,9 @@ public:
 protected:
     virtual MP4FileIO::Writer createWriter() = 0;
 
-    // 获取等待下一帧的视频帧，没有则返回空
-    // Get the video frame waiting for the next one, return null if there is none
-    toolkit::Buffer::Ptr getPendingVideo() const;
+    // 获取该视频track中等待下一帧的帧，没有则返回空
+    // Get the frame waiting for the next one in the video track, return null if there is none
+    toolkit::Buffer::Ptr getPendingVideo(int index) const;
 
 protected:
     // 是否每帧输出一个分片
@@ -218,8 +218,9 @@ protected:
 
 private:
     bool _key_frame = false;
-    // 关键帧之前仍在等待的帧，见inputFrame
-    // The frame before the key frame which is still waiting, see inputFrame
+    // 关键帧所在的track，以及其中关键帧之前仍在等待的帧，见inputFrame
+    // The track of the key frame, and the frame before the key frame which is still waiting in it, see inputFrame
+    int _key_index = 0;
     toolkit::Buffer::Ptr _before_key_frame;
     uint64_t _last_dst = 0;
     std::string _init_segment;

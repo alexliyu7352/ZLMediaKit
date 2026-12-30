@@ -37,9 +37,12 @@ using namespace mediakit;
 #ifdef ENABLE_MP4
 namespace {
 
-constexpr int kVideo = 0;
-constexpr int kAudio = 1;
-constexpr int kAudio2 = 2;
+// track的index，不从0开始以便区分
+// The index of the tracks, which does not start from 0 to distinguish them
+constexpr int kVideo = 10;
+constexpr int kAudio = 11;
+constexpr int kAudio2 = 12;
+constexpr int kVideo2 = 13;
 
 struct Sample {
     int64_t dts;
@@ -66,19 +69,27 @@ void check(bool ok, const string &what) {
     }
 }
 
-// 只解析需要的字段；track_ID从1开始，与添加顺序一致
-// Only the needed fields are parsed. The track_ID starts from 1 in the order of addition
+// 只解析需要的字段；track_ID从1开始，与添加顺序一致，依次为首路视频、两路音频
+// Only the needed fields are parsed. The track_ID starts from 1 in the order of addition, they are the first video and the two audios
 class LiveMuxer : public MP4MuxerMemory {
 public:
     vector<Sample> video;
     vector<Sample> audio;
     vector<Sample> audio2;
+    int audio_segments = 0;
 
     void addTrackCompleted() override { getInitSegment(); }
 
 private:
     void onSegmentData(string data, uint64_t stamp, bool key) override {
         check(!data.empty(), "empty segment");
+        if (!haveVideo()) {
+            // 纯音频时，每个切片都应标记
+            // Each segment should be marked if there is only audio
+            check(key, "an audio segment is not marked");
+            ++audio_segments;
+            return;
+        }
         auto count = video.size();
         parse(data, 0, data.size());
         // 标记之后的第一个画面应为关键帧，标记之前不应有关键帧
@@ -138,7 +149,7 @@ private:
             int64_t duration = read(0x100, _duration);
             auto size = read(0x200, _size);
             auto cts = (int32_t)read(0x800, 0);
-            (_track_id == kVideo + 1 ? video : _track_id == kAudio + 1 ? audio : audio2).emplace_back(Sample { _dts, _dts + cts, duration, key, data.substr(data_pos, size), 0 });
+            (_track_id == 1 ? video : _track_id == 2 ? audio : audio2).emplace_back(Sample { _dts, _dts + cts, duration, key, data.substr(data_pos, size), 0 });
             _dts += duration;
             data_pos += size;
             key = false;
@@ -169,30 +180,31 @@ const string kAudioData("\x21\x10\x04\x60", 4);
 // The video frames are numbered in the input order to check the output
 class Input {
 public:
-    Input(MediaSinkInterface &muxer, CodecId codec = CodecH264) : _muxer(muxer), _codec(codec) {
-        auto video = Factory::getTrackByCodecId(codec);
-        if (codec == CodecH264) {
-            video = std::make_shared<H264Track>(kSps, kPps, 0, 0);
-        } else {
-            video->inputFrame(makeFrame(codec, videoData(codec, 0, true), 0, 0));
-        }
-        video->setIndex(kVideo);
-        muxer.addTrack(video);
-        for (auto index : { kAudio, kAudio2 }) {
-            auto audio = std::make_shared<AACTrack>(string("\x12\x10", 2));
-            audio->setIndex(index);
-            muxer.addTrack(audio);
+    Input(MediaSinkInterface &muxer, CodecId codec = CodecH264, const vector<int> &tracks = { kVideo, kAudio, kAudio2 }) : _muxer(muxer), _codec(codec) {
+        for (auto index : tracks) {
+            Track::Ptr track;
+            if (index == kAudio || index == kAudio2) {
+                track = std::make_shared<AACTrack>(string("\x12\x10", 2));
+            } else if (codec == CodecH264) {
+                track = std::make_shared<H264Track>(kSps, kPps, 0, 0);
+            } else {
+                track = Factory::getTrackByCodecId(codec);
+                track->inputFrame(makeFrame(codec, videoData(codec, 0, true), 0, 0));
+            }
+            track->setIndex(index);
+            muxer.addTrack(track);
         }
         muxer.addTrackCompleted();
     }
 
-    void video(int64_t dts, bool key, int64_t cts = 0) {
+    void video(int64_t dts, bool key, int64_t cts = 0, int index = kVideo) {
         if (key && _codec == CodecH264) {
-            input(kVideo, CodecH264, "\x00\x00\x00\x01" + kSps, dts, dts + cts);
-            input(kVideo, CodecH264, "\x00\x00\x00\x01" + kPps, dts, dts + cts);
+            input(index, CodecH264, "\x00\x00\x00\x01" + kSps, dts, dts + cts);
+            input(index, CodecH264, "\x00\x00\x00\x01" + kPps, dts, dts + cts);
         }
         auto prefix = _codec == CodecH264 ? string("\x00\x00\x00\x01", 4) : string();
-        input(kVideo, _codec, prefix + videoData(_codec, video_count++, key), dts, dts + cts);
+        input(index, _codec, prefix + videoData(_codec, video_count, key), dts, dts + cts);
+        video_count += index == kVideo;
     }
 
     void audio(int64_t dts, int index = kAudio) {
@@ -322,15 +334,16 @@ void testTwoJumps() {
     checkNoGap(muxer.video);
 }
 
-// 5fps视频有一帧较晚时，其上一帧之后的跳变大于一帧小于两帧
-// If a frame of a 5fps video is late, the jump after its previous frame is more than one frame and less than two frames
-void testLateFrame() {
+// 有一帧较晚时，间隔不超过300毫秒的视频在其上一帧之后的跳变大于一帧小于两帧，间隔超过300毫秒的大于两帧小于三帧
+// If a frame is late, the jump after its previous frame is between one frame and two frames for the video whose interval does not exceed 300ms, and it is
+// between two frames and three frames for the video whose interval exceeds 300ms
+void testLateFrame(int interval, int late) {
     LiveMuxer muxer;
     Input input(muxer);
     int64_t dts = 1000;
     for (int i = 0; i < 20; ++i) {
         input.video(dts, i == 0);
-        auto next = dts + (i == 9 ? 360 : 200);
+        auto next = dts + (i == 9 ? late : interval);
         for (; dts < next; dts += 10) {
             input.audio(dts);
         }
@@ -343,7 +356,7 @@ void testLateFrame() {
 // 间隔超过300毫秒时，视频每帧都会重新同步，时间戳每帧都会跳，但是不会有空洞，因此只有首帧需要等待
 // If the interval exceeds 300ms, the video is synchronized again at each frame, so the timestamp jumps at each frame. However, there is no gap, so
 // only the first frame needs to wait
-void testLowFrameRate() {
+void testLowFrameRate(int interval) {
     LiveMuxer muxer;
     Input input(muxer);
     input.lateVideo(1000, 0);
@@ -351,10 +364,10 @@ void testLowFrameRate() {
     for (int i = 1; i < 20; ++i) {
         // 音频的到达有抖动
         // The arrival of the audio has jitter
-        for (; audio < 1000 + i * 500 + (i % 2 ? 40 : 0); audio += 20) {
+        for (; audio < 1000 + i * interval + (i % 2 ? 40 : 0); audio += 20) {
             input.audio(audio);
         }
-        input.video(1000 + i * 500, i % 5 == 0);
+        input.video(1000 + i * interval, i % 5 == 0);
         input.audio(audio);
         audio += 20;
         check((int)muxer.video.size() == (i == 1 ? 0 : i), to_string(i + 1) + " frames input, " + to_string(muxer.video.size()) + " output");
@@ -391,6 +404,34 @@ void testKeyFrame(CodecId codec, bool key_wait) {
     }
 }
 
+// 没有音频且间隔超过300毫秒时，时间戳每帧只增加1毫秒，每两帧就有一帧等待；全是关键帧时，每个切片都应标记，LiveMuxer会检查
+// If there is no audio and the interval exceeds 300ms, the timestamp increases by only 1ms for each frame, so one of every two frames waits. If all the
+// frames are key frames, each segment should be marked, which is checked by LiveMuxer
+void testAllKeyFrames(CodecId codec) {
+    LiveMuxer muxer;
+    Input input(muxer, codec, { kVideo });
+    for (int i = 0; i < 50; ++i) {
+        input.video(1000 + i * 500, true);
+    }
+    check(muxer.video.size() >= 48, "video frames: " + to_string(muxer.video.size()));
+    checkVideo(muxer.video, codec, 1);
+}
+
+// 另一路视频在等待时，不影响本路关键帧的标记，LiveMuxer会检查首路视频
+// The mark of the key frames is not affected by the waiting of the other video track. The first video track is checked by LiveMuxer
+void testTwoVideos(CodecId codec) {
+    LiveMuxer muxer;
+    Input input(muxer, codec, { kVideo, kVideo2 });
+    for (int i = 0; i < 100; ++i) {
+        if (i % 13 == 0) {
+            input.video(1000 + i * 40, i == 0, 0, kVideo2);
+        }
+        input.video(1000 + i * 40, i % 10 == 0);
+    }
+    check(muxer.video.size() >= 98, "video frames: " + to_string(muxer.video.size()));
+    checkVideo(muxer.video, codec, 10);
+}
+
 // 重置后，不能再使用重置之前的等待状态
 // The waiting state before the reset should not be used after the reset
 void testReset() {
@@ -418,7 +459,9 @@ void testNoWait() {
     LiveMuxer muxer;
     Input input(muxer);
     for (int i = 0; i < 25; ++i) {
-        input.video(1000 + i * 40, i == 0, 80);
+        // 第12帧只比上一帧晚2毫秒，仍不等待
+        // The 12th frame is only 2ms later than the previous one, and it does not wait either
+        input.video(i == 12 ? 1442 : 1000 + i * 40, i == 0, 80);
         // rtp的一个包有多个aac时，它们的时间戳相同，此时音频不应等待
         // The timestamps of the aac frames in one rtp packet are the same, and the audio should not wait in this case
         check((int)muxer.audio.size() == input.audio_count, "no wait: the audio is delayed");
@@ -451,6 +494,23 @@ void testSecondAudio() {
     for (auto &sample : muxer.audio2) {
         check(sample.data == kAudioData, "bad audio content");
     }
+}
+
+// 纯音频时，第二路音频等待不影响切片的标记，也不应输出空切片，LiveMuxer会检查
+// If there is only audio, the waiting of the second audio track should not affect the mark of the segments, and no empty segment should be output, which
+// are checked by LiveMuxer
+void testAudioOnly() {
+    LiveMuxer muxer;
+    Input input(muxer, CodecH264, { kAudio, kAudio2 });
+    for (int i = 0; i < 50; ++i) {
+        input.audio(1000 + i * 20);
+        if (i > 30) {
+            input.audio(1000 + i * 20, kAudio2);
+        }
+    }
+    // 第二路音频的首帧与第二帧一起输出，最后一帧尚未输出
+    // The first frame of the second audio track is output together with the second one, and the last frame is not output yet
+    check(muxer.audio_segments == 50 + 19 - 2, "audio only: " + to_string(muxer.audio_segments) + " segments");
 }
 
 void testRecord() {
@@ -494,14 +554,22 @@ int main() {
         run("late video", [&]() { testLateVideo(codec); });
         run("frame before the key frame", [&]() { testKeyFrame(codec, false); });
         run("waiting key frame", [&]() { testKeyFrame(codec, true); });
+        run("all key frames", [&]() { testAllKeyFrames(codec); });
+        run("two videos", [&]() { testTwoVideos(codec); });
     }
     run("short frame", testShortFrame);
     run("two jumps", testTwoJumps);
-    run("late frame", testLateFrame);
-    run("low frame rate", testLowFrameRate);
+    for (auto interval : { 200, 250, 300 }) {
+        run("late frame", [&]() { testLateFrame(interval, 360); });
+    }
+    run("late low frame rate frame", [&]() { testLateFrame(360, 900); });
+    for (auto interval : { 360, 500 }) {
+        run("low frame rate", [&]() { testLowFrameRate(interval); });
+    }
     run("reset", testReset);
     run("no wait", testNoWait);
     run("second audio", testSecondAudio);
+    run("audio only", testAudioOnly);
     run("record", testRecord);
 #endif // ENABLE_MP4
     return ret;
