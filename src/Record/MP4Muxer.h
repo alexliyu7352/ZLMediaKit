@@ -89,6 +89,10 @@ public:
 protected:
     virtual MP4FileIO::Writer createWriter() = 0;
 
+    // 获取等待下一帧的视频帧，没有则返回空
+    // Get the video frame waiting for the next one, return null if there is none
+    toolkit::Buffer::Ptr getPendingVideo() const;
+
 protected:
     // 是否每帧输出一个分片
     // Whether a segment is output for each frame
@@ -107,14 +111,18 @@ private:
 
     struct MP4Track {
         int track_id = -1;
+        bool video = false;
+        // 上一帧输出的dts
+        // The output dts of the previous frame
+        int64_t last_dts = -1;
         Stamp stamp;
         FrameMergerImp merger;
         // 等待下一帧的帧，见writeFrame
         // The frame waiting for the next one, see writeFrame
         toolkit::Buffer::Ptr pending;
-        int64_t pending_dts;
-        int64_t pending_pts;
-        int pending_flags;
+        int64_t pending_dts = 0;
+        int64_t pending_pts = 0;
+        int pending_flags = 0;
     };
 
     void writeFrame(MP4Track &track, const char *data, size_t size, uint64_t dts, uint64_t pts, bool key_frame);
@@ -210,6 +218,9 @@ protected:
 
 private:
     bool _key_frame = false;
+    // 关键帧之前仍在等待的帧，见inputFrame
+    // The frame before the key frame which is still waiting, see inputFrame
+    toolkit::Buffer::Ptr _before_key_frame;
     uint64_t _last_dst = 0;
     std::string _init_segment;
     MP4FileMemory::Ptr _memory_file;

@@ -74,6 +74,15 @@ bool MP4MuxerInterface::haveVideo() const {
     return _have_video;
 }
 
+Buffer::Ptr MP4MuxerInterface::getPendingVideo() const {
+    for (auto &pr : _tracks) {
+        if (pr.second.video && pr.second.pending) {
+            return pr.second.pending;
+        }
+    }
+    return nullptr;
+}
+
 uint64_t MP4MuxerInterface::getDuration() const {
     uint64_t ret = 0;
     for (auto &pr : _tracks) {
@@ -160,22 +169,37 @@ void MP4MuxerInterface::writeFrame(MP4Track &track, const char *data, size_t siz
     int64_t dts_out, pts_out;
     track.stamp.revise(dts, pts, dts_out, pts_out);
     auto flags = key_frame ? MOV_AV_FLAG_KEYFREAME : 0;
+    // 单独输出一帧时，其时长为与上一帧的间隔(首帧为0)
+    // The duration of a frame output alone is the interval from the previous one (0 for the first frame)
+    auto duration = track.last_dts < 0 ? 0 : dts_out - track.last_dts;
+    track.last_dts = dts_out;
 
-    if (track.pending) {
+    auto waited = track.pending != nullptr;
+    if (waited) {
         mp4_writer_write(_mov_writter.get(), track.track_id, track.pending->data(), track.pending->size(), track.pending_pts, track.pending_dts, track.pending_flags);
         track.pending = nullptr;
-    } else if (_segment_per_frame && track.stamp.getRelativeStamp() > dts_out) {
-        // 音视频同步在本帧之后才生效，下一帧的时间戳会向前跳。而单独输出一帧时，其时长为与上一帧的间隔(首帧为0)，因此与下一帧之间有空洞，
-        // mse播放器会停在空洞处，并丢弃后续画面直到下一个关键帧。所以等下一帧一起输出，使本帧的时长覆盖到下一帧，最多等一帧
-        // The audio and video synchronization takes effect after this frame, so the timestamp of the next frame jumps forward. However, if a
-        // frame is output alone, its duration is the interval from the previous one (0 for the first frame), so there is a gap before the next
-        // frame. Mse players stop at the gap and discard the pictures until the next key frame. So output this frame together with the next
-        // one to make its duration reach the next one, it waits for one frame at most
-        track.pending = std::make_shared<BufferString>(string(data, size));
-        track.pending_dts = dts_out;
-        track.pending_pts = pts_out;
-        track.pending_flags = flags;
-        return;
+    }
+
+    if (_segment_per_frame) {
+        // 音视频同步在本帧之后才生效时，下一帧的时间戳会向前跳，其间隔为跳变加上正常间隔，超过本帧时长的两倍时mse播放器认为有空洞。
+        // 间隔超过300毫秒的低帧率视频每帧都会重新同步(见Stamp)，正常间隔已包含在跳变中
+        // If the audio and video synchronization takes effect after this frame, the timestamp of the next frame jumps forward, and its interval is the
+        // jump plus the normal interval. Mse players regard it as a gap if it exceeds twice the duration of this frame. The low frame rate video
+        // whose interval exceeds 300ms is synchronized again at each frame (see Stamp), and the normal interval is included in the jump
+        auto jump = !waited && track.stamp.getRelativeStamp() - dts_out > (duration > 300 ? duration * 2 : duration);
+        // 与上一帧的时间戳几乎相同
+        // The timestamp is almost the same as the previous one
+        auto too_short = track.video && dts_out > 0 && duration <= 1;
+        if (jump || too_short) {
+            // mse播放器会停在空洞处，并丢弃后续画面直到下一个关键帧，所以等下一帧一起输出，使本帧的时长覆盖到下一帧，每帧最多等一帧
+            // Mse players stop at the gap and discard the pictures until the next key frame. So output this frame together with the next one to make
+            // its duration reach the next one, each frame waits for one frame at most
+            track.pending = std::make_shared<BufferString>(string(data, size));
+            track.pending_dts = dts_out;
+            track.pending_pts = pts_out;
+            track.pending_flags = flags;
+            return;
+        }
     }
     mp4_writer_write(_mov_writter.get(), track.track_id, data, size, pts_out, dts_out, flags);
 }
@@ -223,6 +247,7 @@ bool MP4MuxerInterface::addTrack(const Track::Ptr &track) {
             return false;
         }
         _tracks[track->getIndex()].track_id = track_id;
+        _tracks[track->getIndex()].video = true;
         _have_video = true;
         _non_iframe_video_count = 0;
     } else if (track->getTrackType() == TrackAudio) {
@@ -266,6 +291,7 @@ void MP4MuxerMemory::resetTracks() {
     MP4MuxerInterface::resetTracks();
     _memory_file = std::make_shared<MP4FileMemory>();
     _init_segment.clear();
+    _before_key_frame = nullptr;
 }
 
 bool MP4MuxerMemory::inputFrame(const Frame::Ptr &frame) {
@@ -289,12 +315,33 @@ bool MP4MuxerMemory::inputFrame(const Frame::Ptr &frame) {
 
     // only audio all frame is key frame
     if (frame->keyFrame() || !haveVideo()) {
-        _key_frame = true;
+        // 关键帧之前的帧还在等待时(见writeFrame)，等它输出后才能标记关键帧，否则标记之后的第一个画面不是关键帧
+        // If the frame before the key frame is still waiting (see writeFrame), the key frame can only be marked after that frame is output,
+        // otherwise the first picture after the mark is not a key frame
+        _before_key_frame = getPendingVideo();
+        if (!_before_key_frame) {
+            _key_frame = true;
+        }
     }
+    auto last_dts = _last_dst;
     if (frame->getTrackType() == TrackVideo || !haveVideo()) {
         _last_dst = frame->dts();
     }
-    return MP4MuxerInterface::inputFrame(frame);
+
+    auto ret = MP4MuxerInterface::inputFrame(frame);
+    if (_before_key_frame && _before_key_frame != getPendingVideo()) {
+        // 关键帧之前的帧已写入，单独输出它
+        // The frame before the key frame has been written, output it alone
+        if (getPendingVideo()) {
+            // 关键帧自己也在等待，尚未写入，因此还没有触发生成分片
+            // The key frame is also waiting and not written yet, so the fragment is not generated by it
+            saveSegment();
+        }
+        onSegmentData(_memory_file->getAndClearMemory(), last_dts, false);
+        _before_key_frame = nullptr;
+        _key_frame = true;
+    }
+    return ret;
 }
 
 } // namespace mediakit
